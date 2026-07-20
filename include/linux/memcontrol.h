@@ -119,6 +119,12 @@ struct mem_cgroup_per_node {
 	atomic_t		slab_reclaimable;
 	atomic_t		slab_unreclaimable;
 #endif
+
+	// Maximum number of pages that this cgroup can allocate on this node.
+	unsigned long max;
+
+	// Tracks number of currently allocated pages on this node for memcg.
+	struct page_counter memory;
 };
 
 struct mem_cgroup_threshold {
@@ -320,6 +326,8 @@ struct mem_cgroup {
 	spinlock_t event_list_lock;
 #endif /* CONFIG_MEMCG_V1 */
 
+	bool spans_zone_movable;
+	unsigned long movable_watermark;
 	struct mem_cgroup_per_node *nodeinfo[];
 };
 
@@ -728,6 +736,19 @@ out:
 	if (unlikely(lruvec->pgdat != pgdat))
 		lruvec->pgdat = pgdat;
 	return lruvec;
+}
+
+extern bool memcg_zone_allowed(struct zoneref *z, bool **memcg_spans_zone_movable, bool prefer_zone_movable, unsigned int order);
+
+static inline bool __memcg_zone_allowed(struct zoneref *z, bool **memcg_spans_zone_movable, bool prefer_zone_movable, unsigned int order)
+{
+	return memcg_zone_allowed(z, memcg_spans_zone_movable, prefer_zone_movable, order);
+}
+
+extern bool memcg_node_allowed(int nid, unsigned int order, bool want_zone_movable);
+
+static inline bool __memcg_node_allowed(int nid, unsigned int order, bool want_zone_movable) {
+	return memcg_node_allowed(nid, order, want_zone_movable);
 }
 
 /**

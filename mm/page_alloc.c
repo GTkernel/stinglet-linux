@@ -3798,6 +3798,9 @@ get_page_from_freelist(gfp_t gfp_mask, unsigned int order, int alloc_flags,
 	bool no_fallback;
 	bool skip_kswapd_nodes = nr_online_nodes > 1;
 	bool skipped_kswapd_nodes = false;
+	bool prefer_zone_movable = (gfp_mask & __GFP_MOVABLE);
+	bool *memcg_spans_zone_movable = NULL;
+	int r;
 
 retry:
 	/*
@@ -3811,10 +3814,15 @@ retry:
 		struct page *page;
 		unsigned long mark;
 
-		if (cpusets_enabled() &&
-			(alloc_flags & ALLOC_CPUSET) &&
-			!__cpuset_zone_allowed(zone, gfp_mask))
+		if (cpusets_enabled() && (alloc_flags & ALLOC_CPUSET)) {
+			r = __cpuset_zone_allowed_part_1(zone);
+			if (r == 1 || (r == 2 && __memcg_zone_allowed(z, &memcg_spans_zone_movable, prefer_zone_movable, order)))
+				goto try_this_node;
+			if (!__cpuset_zone_allowed_part_2(zone, gfp_mask))
 				continue;
+		}
+
+try_this_node:
 		/*
 		 * When allocating a page cache page for writing, we
 		 * want to get it from a node that is within its dirty
@@ -3845,7 +3853,8 @@ retry:
 		}
 
 		if (no_fallback && !defrag_mode && nr_online_nodes > 1 &&
-		    zone != zonelist_zone(ac->preferred_zoneref)) {
+		    zone != zonelist_zone(ac->preferred_zoneref) &&
+			!(prefer_zone_movable && memcg_spans_zone_movable && *memcg_spans_zone_movable && ac->preferred_zoneref->zone_idx < ZONE_MOVABLE)) {
 			int local_nid;
 
 			/*
@@ -3971,6 +3980,12 @@ try_this_zone:
 	if (skip_kswapd_nodes && skipped_kswapd_nodes) {
 		skip_kswapd_nodes = false;
 		goto retry;
+	}
+
+	if (prefer_zone_movable) {
+		prefer_zone_movable = false;
+		if (memcg_spans_zone_movable && *memcg_spans_zone_movable)
+			goto retry;
 	}
 
 	/*
@@ -5078,6 +5093,9 @@ static inline bool prepare_alloc_pages(gfp_t gfp_mask, unsigned int order,
 		struct alloc_context *ac, gfp_t *alloc_gfp,
 		unsigned int *alloc_flags)
 {
+	nodemask_t tmp_nodemask;
+	int nid;
+
 	ac->highest_zoneidx = gfp_zone(gfp_mask);
 	ac->zonelist = node_zonelist(preferred_nid, gfp_mask);
 	ac->nodemask = nodemask;
@@ -5089,10 +5107,25 @@ static inline bool prepare_alloc_pages(gfp_t gfp_mask, unsigned int order,
 		 * When we are in the interrupt context, it is irrelevant
 		 * to the current task context. It means that any node ok.
 		 */
-		if (in_task() && !ac->nodemask)
-			ac->nodemask = &cpuset_current_mems_allowed;
-		else
+		if (in_task() && !ac->nodemask) {
+			tmp_nodemask = NODE_MASK_NONE;
+
+			for_each_node_mask(nid, cpuset_current_mems_allowed) {
+				if (__memcg_node_allowed(nid, order, ac->highest_zoneidx >= ZONE_MOVABLE))
+					node_set(nid, tmp_nodemask);
+			}
+
+			if (ac->highest_zoneidx >= ZONE_MOVABLE && nodes_empty(tmp_nodemask)) {
+				for_each_node_mask(nid, cpuset_current_mems_allowed) {
+					if (__memcg_node_allowed(nid, order, false))
+						node_set(nid, tmp_nodemask);
+				}
+			}
+
+			ac->nodemask = &tmp_nodemask;
+		} else {
 			*alloc_flags |= ALLOC_CPUSET;
+		}
 	}
 
 	might_alloc(gfp_mask);
@@ -5316,6 +5349,7 @@ struct page *__alloc_frozen_pages_noprof(gfp_t gfp, unsigned int order,
 	 */
 	gfp = current_gfp_context(gfp);
 	alloc_gfp = gfp;
+
 	if (!prepare_alloc_pages(gfp, order, preferred_nid, nodemask, &ac,
 			&alloc_gfp, &alloc_flags))
 		return NULL;

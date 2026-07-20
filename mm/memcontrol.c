@@ -3713,6 +3713,9 @@ static bool alloc_mem_cgroup_per_node_info(struct mem_cgroup *memcg, int node)
 	lruvec_init(&pn->lruvec);
 	pn->memcg = memcg;
 
+	pn->max = PAGE_COUNTER_MAX;
+	page_counter_init(&pn->memory, NULL, false);
+
 	memcg->nodeinfo[node] = pn;
 	return true;
 fail:
@@ -3784,6 +3787,8 @@ static struct mem_cgroup *mem_cgroup_alloc(struct mem_cgroup *parent)
 	for_each_node(node)
 		if (!alloc_mem_cgroup_per_node_info(memcg, node))
 			goto fail;
+
+	memcg->spans_zone_movable = false;
 
 	if (memcg_wb_domain_init(memcg, GFP_KERNEL))
 		goto fail;
@@ -4565,6 +4570,98 @@ static inline unsigned long lruvec_page_state_output(struct lruvec *lruvec,
 		memcg_page_state_output_unit(item);
 }
 
+bool memcg_node_allowed(int nid, unsigned int order, bool want_zone_movable)
+{
+	struct mem_cgroup *memcg;
+	struct mem_cgroup_per_node *pn;
+	struct zone *node_zones;
+	unsigned long max, current_pages, current_global_pages;
+
+	memcg = mem_cgroup_from_task(current);
+	if (!memcg)
+		return true;
+
+	pn = memcg->nodeinfo[nid];
+	if (!pn)
+		return true;
+
+	max = READ_ONCE(pn->max);
+	if (max == PAGE_COUNTER_MAX)
+		return true;
+
+	current_pages = page_counter_read(&pn->memory);
+
+	// todo (matteo olivi): if the following branch is taken, drain the per-CPU stocks for this
+	// cgroup. Otherwise, the stock pages are stranded. I didn't do that because in the machines
+	// where I was running my experiments the largest possible stock for a cgroup (cumulatively over
+	// all CPUs) is 32 MiB => the amount of waste is negligible in my experiments (which have a
+	// small number of cgroups). But in production we'd want to avoid that.
+	if (current_pages >= max || (max - current_pages) < (1 << order))
+		return false;
+
+	// If we're here, this node is within the limit.
+
+	if (want_zone_movable && memcg->spans_zone_movable) {
+		current_global_pages = page_counter_read(&memcg->memory);
+
+		if (current_global_pages < memcg->movable_watermark)
+			return true;
+
+		node_zones = NODE_DATA(nid)->node_zones;
+
+		if (!populated_zone(&node_zones[ZONE_MOVABLE]))
+			return false;
+
+		// TODO (matteo olivi): we're strict and enforce that only ZONE_MOVABLE must be populated.
+		// This is ok in my testbeds, but at some point we want to be more liberal and allow other
+		// zones as well.
+		for (int i = 0; i < ZONE_MOVABLE; i++)
+			if (populated_zone(&node_zones[i]))
+				return false;
+	}
+
+	return true;
+}
+
+bool memcg_zone_allowed(struct zoneref *z, bool **memcg_spans_zone_movable, bool want_zone_movable, unsigned int order)
+{
+	struct mem_cgroup *memcg;
+	struct mem_cgroup_per_node *pn;
+	unsigned long max, current_pages, current_global_pages;
+
+	memcg = mem_cgroup_from_task(current);
+	if (!memcg)
+		return true;
+
+	if (!(*memcg_spans_zone_movable))
+		*memcg_spans_zone_movable = &memcg->spans_zone_movable;
+
+	pn = memcg->nodeinfo[zone_to_nid(z->zone)];
+	if (!pn)
+		return true;
+
+	max = READ_ONCE(pn->max);
+	if (max == PAGE_COUNTER_MAX)
+		return true;
+
+	current_pages = page_counter_read(&pn->memory);
+
+	// todo (matteo olivi): if the following branch is taken, drain the per-CPU stocks for this
+	// cgroup. Otherwise, the stock pages are stranded. I didn't do that because in the machines
+	// where I was running my experiments the largest possible stock for a cgroup (cumulatively over
+	// all CPUs) is 32 MiB => the amount of waste is negligible. But in production we'd want to
+	// avoid that.
+	if (current_pages >= max || (max - current_pages) < (1 << order))
+		return false;
+
+	// If we're here, the node is within the per-node limit.
+	current_global_pages = page_counter_read(&memcg->memory);
+	return !(want_zone_movable &&
+		**memcg_spans_zone_movable &&
+		z->zone_idx < ZONE_MOVABLE &&
+		current_global_pages >= memcg->movable_watermark);
+}
+
 static int memory_numa_stat_show(struct seq_file *m, void *v)
 {
 	int i;
@@ -4592,6 +4689,76 @@ static int memory_numa_stat_show(struct seq_file *m, void *v)
 	}
 
 	return 0;
+}
+
+static int memory_max_per_node_show(struct seq_file *m, void *v)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_seq(m);
+	unsigned long max;
+	int nid;
+
+	for_each_node(nid) {
+		max = READ_ONCE(memcg->nodeinfo[nid]->max);
+		if (max != PAGE_COUNTER_MAX)
+			seq_printf(m, "%d %llu\n", nid, (u64)max * PAGE_SIZE);
+	}
+
+	return 0;
+}
+
+static ssize_t memory_max_per_node_write(struct kernfs_open_file *of,
+				char *buf, size_t nbytes, loff_t off)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_css(of_css(of));
+	struct mem_cgroup_per_node *node_info;
+	struct zone *node_zones;
+	bool spans_zone_movable;
+	char *node_id_str;
+	unsigned long max, movable_watermark;
+	int node_id, err;
+
+	buf = strstrip(buf);
+	node_id_str = strsep(&buf, " ");
+
+	if (!node_id_str || !buf || kstrtoint(node_id_str, 10, &node_id))
+		return -EINVAL;
+
+	if (node_id < 0 || node_id >= num_possible_nodes())
+		return -EINVAL;
+
+	err = page_counter_memparse(buf, "max", &max);
+	if (err)
+		return err;
+
+	node_info = memcg->nodeinfo[node_id];
+
+	xchg(&node_info->max, max);
+
+	if (!memcg->spans_zone_movable) {
+		node_zones = NODE_DATA(node_id)->node_zones;
+
+		spans_zone_movable = populated_zone(&node_zones[ZONE_MOVABLE]);
+
+		// TODO (matteo olivi): we're strict and enforce that only ZONE_MOVABLE must be populated.
+		// This is ok in my testbeds, but at some point we want to be more liberal and allow other
+		// zones as well.
+		if (spans_zone_movable) {
+			for (int i = 0; i < ZONE_MOVABLE; i++)
+				if (populated_zone(&node_zones[i])) {
+					spans_zone_movable = false;
+					break;
+				}
+		}
+
+		WRITE_ONCE(memcg->spans_zone_movable, spans_zone_movable);
+
+		if (spans_zone_movable) {
+			movable_watermark = ((READ_ONCE(memcg->memory.max)-max)*99)/100;
+			WRITE_ONCE(memcg->movable_watermark, movable_watermark);
+		}
+	}
+
+	return nbytes;
 }
 #endif
 
@@ -4698,6 +4865,12 @@ static struct cftype memory_files[] = {
 		.name = "numa_stat",
 		.seq_show = memory_numa_stat_show,
 	},
+	{
+		.name = "max_per_node",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = memory_max_per_node_show,
+		.write = memory_max_per_node_write,
+	},
 #endif
 	{
 		.name = "oom.group",
@@ -4802,15 +4975,22 @@ void mem_cgroup_calculate_protection_path(struct mem_cgroup *root,
 static int charge_memcg(struct folio *folio, struct mem_cgroup *memcg,
 			gfp_t gfp)
 {
-	int ret;
+	struct mem_cgroup_per_node *pn;
+	long nr_pages = folio_nr_pages(folio);
+	int nid, ret;
 
-	ret = try_charge(memcg, gfp, folio_nr_pages(folio));
+	ret = try_charge(memcg, gfp, nr_pages);
 	if (ret)
 		goto out;
 
 	css_get(&memcg->css);
 	commit_charge(folio, memcg);
 	memcg1_commit_charge(folio, memcg);
+
+	nid = folio_nid(folio);
+	pn = memcg->nodeinfo[nid];
+	if (pn)
+		page_counter_charge(&pn->memory, nr_pages);
 out:
 	return ret;
 }
@@ -4913,8 +5093,15 @@ static inline void uncharge_gather_clear(struct uncharge_gather *ug)
 
 static void uncharge_batch(const struct uncharge_gather *ug)
 {
+	struct mem_cgroup_per_node *pn;
+
 	if (ug->nr_memory) {
 		memcg_uncharge(ug->memcg, ug->nr_memory);
+
+		pn = ug->memcg->nodeinfo[ug->nid];
+		if (pn)
+			page_counter_uncharge(&pn->memory, ug->nr_memory);
+
 		if (ug->nr_kmem) {
 			mod_memcg_state(ug->memcg, MEMCG_KMEM, -ug->nr_kmem);
 			memcg1_account_kmem(ug->memcg, -ug->nr_kmem);
