@@ -5,7 +5,6 @@
  *
  ******************************************************************************/
 #include <drv_types.h>
-#include <rtw_debug.h>
 
 /*
 * Translate the OS dependent @param error_code to OS independent RTW_STATUS_CODE
@@ -224,12 +223,9 @@ struct rtw_cbuf *rtw_cbuf_alloc(u32 size)
 {
 	struct rtw_cbuf *cbuf;
 
-	cbuf = rtw_malloc(struct_size(cbuf, bufs, size));
-
-	if (cbuf) {
-		cbuf->write = cbuf->read = 0;
+	cbuf = kzalloc(struct_size(cbuf, bufs, size), GFP_KERNEL);
+	if (cbuf)
 		cbuf->size = size;
-	}
 
 	return cbuf;
 }
