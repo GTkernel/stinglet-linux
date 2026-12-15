@@ -5093,7 +5093,6 @@ static inline bool prepare_alloc_pages(gfp_t gfp_mask, unsigned int order,
 		struct alloc_context *ac, gfp_t *alloc_gfp,
 		unsigned int *alloc_flags)
 {
-	nodemask_t tmp_nodemask;
 	int nid;
 
 	ac->highest_zoneidx = gfp_zone(gfp_mask);
@@ -5108,21 +5107,21 @@ static inline bool prepare_alloc_pages(gfp_t gfp_mask, unsigned int order,
 		 * to the current task context. It means that any node ok.
 		 */
 		if (in_task() && !ac->nodemask) {
-			tmp_nodemask = NODE_MASK_NONE;
+			nodes_clear(ac->memcg_nodemask);
 
 			for_each_node_mask(nid, cpuset_current_mems_allowed) {
 				if (__memcg_node_allowed(nid, order, ac->highest_zoneidx >= ZONE_MOVABLE))
-					node_set(nid, tmp_nodemask);
+					node_set(nid, ac->memcg_nodemask);
 			}
 
-			if (ac->highest_zoneidx >= ZONE_MOVABLE && nodes_empty(tmp_nodemask)) {
+			if (ac->highest_zoneidx >= ZONE_MOVABLE && nodes_empty(ac->memcg_nodemask)) {
 				for_each_node_mask(nid, cpuset_current_mems_allowed) {
 					if (__memcg_node_allowed(nid, order, false))
-						node_set(nid, tmp_nodemask);
+						node_set(nid, ac->memcg_nodemask);
 				}
 			}
 
-			ac->nodemask = &tmp_nodemask;
+			ac->nodemask = &ac->memcg_nodemask;
 		} else {
 			*alloc_flags |= ALLOC_CPUSET;
 		}

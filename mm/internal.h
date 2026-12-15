@@ -624,6 +624,9 @@ struct alloc_context {
 	bool spread_dirty_pages;
 	/* Set by __alloc_pages_slowpath() before reclaim and compaction */
 	unsigned int reclaim_compact_order;
+
+	/* Nodes with room under memory.max_per_node */
+	nodemask_t memcg_nodemask;
 };
 
 /*
