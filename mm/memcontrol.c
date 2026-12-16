@@ -5083,7 +5083,9 @@ struct uncharge_gather {
 	unsigned long nr_memory;
 	unsigned long pgpgout;
 	unsigned long nr_kmem;
+	unsigned long nr_run_pages;
 	int nid;
+	int run_nid;
 };
 
 static inline void uncharge_gather_clear(struct uncharge_gather *ug)
@@ -5091,16 +5093,29 @@ static inline void uncharge_gather_clear(struct uncharge_gather *ug)
 	memset(ug, 0, sizeof(*ug));
 }
 
-static void uncharge_batch(const struct uncharge_gather *ug)
+static void uncharge_run(struct uncharge_gather *ug)
 {
-	struct mem_cgroup_per_node *pn;
+	if (!ug->nr_run_pages)
+		return;
 
+	page_counter_uncharge(&ug->memcg->nodeinfo[ug->run_nid]->memory,
+			      ug->nr_run_pages);
+	ug->nr_run_pages = 0;
+}
+
+static void uncharge_run_add(struct uncharge_gather *ug, int nid,
+			     long nr_pages)
+{
+	if (ug->run_nid != nid)
+		uncharge_run(ug);
+	ug->run_nid = nid;
+	ug->nr_run_pages += nr_pages;
+}
+
+static void uncharge_batch(struct uncharge_gather *ug)
+{
 	if (ug->nr_memory) {
 		memcg_uncharge(ug->memcg, ug->nr_memory);
-
-		pn = ug->memcg->nodeinfo[ug->nid];
-		if (pn)
-			page_counter_uncharge(&pn->memory, ug->nr_memory);
 
 		if (ug->nr_kmem) {
 			mod_memcg_state(ug->memcg, MEMCG_KMEM, -ug->nr_kmem);
@@ -5110,6 +5125,8 @@ static void uncharge_batch(const struct uncharge_gather *ug)
 	}
 
 	memcg1_uncharge_batch(ug->memcg, ug->pgpgout, ug->nr_memory, ug->nid);
+
+	uncharge_run(ug);
 
 	/* drop reference from uncharge_folio */
 	css_put(&ug->memcg->css);
@@ -5159,13 +5176,16 @@ static void uncharge_folio(struct folio *folio, struct uncharge_gather *ug)
 	if (folio_memcg_kmem(folio)) {
 		ug->nr_memory += nr_pages;
 		ug->nr_kmem += nr_pages;
+		uncharge_run_add(ug, folio_nid(folio), nr_pages);
 
 		folio->memcg_data = 0;
 		obj_cgroup_put(objcg);
 	} else {
 		/* LRU pages aren't accounted at the root level */
-		if (!mem_cgroup_is_root(memcg))
+		if (!mem_cgroup_is_root(memcg)) {
 			ug->nr_memory += nr_pages;
+			uncharge_run_add(ug, folio_nid(folio), nr_pages);
+		}
 		ug->pgpgout++;
 
 		WARN_ON_ONCE(folio_unqueue_deferred_split(folio));
