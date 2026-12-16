@@ -1363,6 +1363,8 @@ __always_inline bool __free_pages_prepare(struct page *page,
 
 	trace_mm_page_free(page, order);
 	kmsan_free_page(page, order);
+	/* drop a per-node reservation that was never turned into a charge */
+	memcg_node_release_page(page, order);
 
 	if (memcg_kmem_online() && PageMemcgKmem(page))
 		__memcg_kmem_uncharge_page(page, order);
@@ -3800,6 +3802,7 @@ get_page_from_freelist(gfp_t gfp_mask, unsigned int order, int alloc_flags,
 	bool skipped_kswapd_nodes = false;
 	bool prefer_zone_movable = (gfp_mask & __GFP_MOVABLE);
 	bool *memcg_spans_zone_movable = NULL;
+	struct mem_cgroup *reserved;
 	int r;
 
 retry:
@@ -3948,10 +3951,20 @@ check_alloc_wmark:
 		}
 
 try_this_zone:
+		/*
+		 * The checks above only steer placement. This is what enforces
+		 * the per-node limit: charge it before taking the page.
+		 */
+		reserved = NULL;
+		if (ac->memcg_reserve &&
+		    !memcg_node_try_reserve(zone_to_nid(zone), order, &reserved))
+			continue;
+
 		page = rmqueue(zonelist_zone(ac->preferred_zoneref), zone, order,
 				gfp_mask, alloc_flags, ac->migratetype);
 		if (page) {
 			prep_new_page(page, order, gfp_mask, alloc_flags);
+			memcg_node_commit_reservation(page, order, reserved);
 
 			/*
 			 * If this is a high-order atomic allocation then check
@@ -3962,6 +3975,9 @@ try_this_zone:
 
 			return page;
 		} else {
+			memcg_node_cancel_reservation(zone_to_nid(zone), order,
+						      reserved);
+
 			if (cond_accept_memory(zone, order, alloc_flags))
 				goto try_this_zone;
 
@@ -4232,6 +4248,18 @@ __alloc_pages_direct_compact(gfp_t gfp_mask, unsigned int order,
 	/* Prep a captured page if available */
 	if (page)
 		prep_new_page(page, order, gfp_mask, alloc_flags);
+
+	/* A captured page skipped the freelist, so reserve for it here. */
+	if (page && ac->memcg_reserve) {
+		struct mem_cgroup *reserved;
+
+		if (memcg_node_try_reserve(page_to_nid(page), order, &reserved)) {
+			memcg_node_commit_reservation(page, order, reserved);
+		} else {
+			__free_pages(page, order);
+			page = NULL;
+		}
+	}
 
 	/* Try get a page from the freelist if available */
 	if (!page)
@@ -5348,6 +5376,10 @@ struct page *__alloc_frozen_pages_noprof(gfp_t gfp, unsigned int order,
 	 */
 	gfp = current_gfp_context(gfp);
 	alloc_gfp = gfp;
+
+	/* decided on the caller's gfp: alloc_gfp may gain __GFP_HARDWALL */
+	ac.memcg_reserve = static_branch_unlikely(&memcg_node_limit_key) &&
+			   memcg_node_reserve_eligible(gfp, order);
 
 	if (!prepare_alloc_pages(gfp, order, preferred_nid, nodemask, &ac,
 			&alloc_gfp, &alloc_flags))

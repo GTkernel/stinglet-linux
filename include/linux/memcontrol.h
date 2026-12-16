@@ -120,10 +120,10 @@ struct mem_cgroup_per_node {
 	atomic_t		slab_unreclaimable;
 #endif
 
-	// Maximum number of pages that this cgroup can allocate on this node.
-	unsigned long max;
-
-	// Tracks number of currently allocated pages on this node for memcg.
+	/*
+	 * Pages held on this node, both charged and reserved by the page
+	 * allocator. The counter's max is the per-node limit.
+	 */
 	struct page_counter memory;
 };
 
@@ -749,6 +749,29 @@ extern bool memcg_node_allowed(int nid, unsigned int order, bool want_zone_movab
 
 static inline bool __memcg_node_allowed(int nid, unsigned int order, bool want_zone_movable) {
 	return memcg_node_allowed(nid, order, want_zone_movable);
+}
+
+/*
+ * The page allocator reserves room under memory.max_per_node before taking a
+ * page. The memcg charge takes over the reservation, or freeing releases it.
+ */
+extern struct page_ext_operations memcg_node_page_ext_ops;
+DECLARE_STATIC_KEY_FALSE(memcg_node_limit_key);
+
+bool memcg_node_reserve_eligible(gfp_t gfp, unsigned int order);
+bool memcg_node_try_reserve(int nid, unsigned int order,
+			    struct mem_cgroup **reserved);
+void memcg_node_cancel_reservation(int nid, unsigned int order,
+				   struct mem_cgroup *reserved);
+void memcg_node_commit_reservation(struct page *page, unsigned int order,
+				   struct mem_cgroup *reserved);
+void __memcg_node_release_page(struct page *page, unsigned int order);
+
+static inline void memcg_node_release_page(struct page *page,
+					   unsigned int order)
+{
+	if (static_branch_unlikely(&memcg_node_limit_key))
+		__memcg_node_release_page(page, order);
 }
 
 /**

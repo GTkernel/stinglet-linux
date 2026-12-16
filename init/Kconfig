@@ -1034,6 +1034,7 @@ config CGROUP_FAVOR_DYNMODS
 config MEMCG
 	bool "Memory controller"
 	select PAGE_COUNTER
+	select PAGE_EXTENSION
 	select EVENTFD
 	select SLAB_OBJ_EXT
 	select VM_EVENT_COUNTERS
