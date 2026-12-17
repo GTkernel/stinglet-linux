@@ -1,9 +1,12 @@
 # Building and testing the kernel on CloudLab
 
+This kernel adds `memory.max_per_node` to cgroup v2, which caps how much memory
+a cgroup can use on each NUMA node.
+
 ## Node
 
 Use one bare-metal c220g5 or c240g5 node (both have two NUMA nodes) running Ubuntu
-22.04. Run the commands below on the node, in order, in one shell.
+22.04. Run the commands below on the node, in order.
 
 ## Build and install
 
@@ -11,7 +14,8 @@ Use one bare-metal c220g5 or c240g5 node (both have two NUMA nodes) running Ubun
 sudo apt-get update
 sudo apt-get install -y git build-essential flex bison libssl-dev libelf-dev bc rsync
 
-git clone --depth 1 -b fg-cgroups-v6.18 https://github.com/GTkernel/stinglet-linux.git
+BRANCH=fg-cgroups-v6.18   # the branch this file is on
+git clone --depth 1 -b $BRANCH https://github.com/GTkernel/stinglet-linux.git
 cd stinglet-linux
 
 cp /boot/config-$(uname -r) .config
@@ -46,12 +50,13 @@ sudo grub-reboot "Advanced options for Ubuntu>Ubuntu, with Linux $(make -s kerne
 sudo reboot
 ```
 
-After reconnecting, `uname -r` should end in `-stinglet+`.
+After reconnecting, `uname -r` should contain `-stinglet`.
 
 ## Try `memory.max_per_node`
 
-The limit is written as `<node> <bytes>`, and suffixes such as `M` and `G` work.
-It is only enforced once a child cpuset exists, so enable both controllers. This
+The limit is written as `<node> <bytes>`. Suffixes such as `M` and `G` work, and
+`<node> max` removes the limit. Reading the file lists the nodes that have a
+limit. It is only enforced once a child cpuset exists, so enable both controllers. This
 gives a cgroup 256 MiB on node 0, then writes 400 MiB from a shell running on
 node 0:
 
@@ -66,7 +71,8 @@ sudo sh -c "echo \$\$ > $cg/cgroup.procs && dd if=/dev/zero of=/dev/shm/demo bs=
 grep -E "^(anon|shmem) " $cg/memory.numa_stat
 ```
 
-`shmem` should show at most 256 MiB on `N0` and the rest on `N1`. Clean up with:
+The counts are in bytes. `shmem` should show no more than 268435456 (256 MiB) on
+`N0` and the rest on `N1`. Clean up with:
 
 ```bash
 sudo rm /dev/shm/demo
@@ -75,13 +81,13 @@ sudo rmdir $cg
 
 ## Run the selftest
 
-From the source directory:
+From the source directory (`stinglet-linux`):
 
 ```bash
-cd ~/stinglet-linux
 make headers
 make -C tools/testing/selftests/cgroup $PWD/tools/testing/selftests/cgroup/test_memcg_node_limit
 sudo tools/testing/selftests/cgroup/test_memcg_node_limit
 ```
 
-All three cases should pass.
+Every case should pass. Run it after any change to the memory controller or the
+page allocator.
