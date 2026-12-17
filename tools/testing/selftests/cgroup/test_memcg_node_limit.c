@@ -1,18 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
-/*
- * Test that memory.max_per_node holds under concurrent page allocation.
- *
- * Node 0 is filled to its limit, the limit is raised by one page, and NTHREADS
- * threads each allocate one page. At most one may land on node 0.
- *
- * To line the threads up, each page is filled with UFFDIO_COPY from a source
- * page that is itself registered with userfaultfd. The kernel allocates the
- * destination page (per-node check), blocks while copying from the source, and
- * only charges it (per-node count) once the source fault is resolved.
- */
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <linux/limits.h>
+#include <linux/mempolicy.h>
 #include <linux/userfaultfd.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -36,11 +26,11 @@ static char *src, *dst;
 static int uffd;
 static atomic_int go[NTHREADS], done[NTHREADS];
 
-static int set_limit(const char *cg, unsigned long bytes)
+static int set_limit(const char *cg, int node, unsigned long bytes)
 {
 	char buf[64];
 
-	snprintf(buf, sizeof(buf), "0 %lu", bytes);
+	snprintf(buf, sizeof(buf), "%d %lu", node, bytes);
 	return cg_write(cg, "memory.max_per_node", buf);
 }
 
@@ -109,7 +99,15 @@ static void release(uint64_t addr)
 		ksft_exit_fail_perror("UFFDIO_ZEROPAGE");
 }
 
-/* Runs in a child that is already inside the cgroup. */
+/*
+ * This test fills node 0 to its limit, raises the limit by one page, and has
+ * NTHREADS threads each allocate one page. At most one may land on node 0.
+ *
+ * To line the threads up, each page is filled with UFFDIO_COPY from a source
+ * page that is itself registered with userfaultfd. The kernel allocates the
+ * destination page (per-node check), blocks while copying from the source, and
+ * only charges it (per-node count) once the source fault is resolved.
+ */
 static int allocate_one_slot(const char *cg, void *arg)
 {
 	int serial = (long)arg;
@@ -141,7 +139,7 @@ static int allocate_one_slot(const char *cg, void *arg)
 	watch(dst);
 
 	/* fill node 0 to its limit: stop at the first page that spills over */
-	if (set_limit(cg, BASE))
+	if (set_limit(cg, 0, BASE))
 		return KSFT_FAIL;
 	fill = map_pages(2 * BASE);
 	for (off = 0; off < 2 * BASE; off += PG) {
@@ -155,7 +153,7 @@ static int allocate_one_slot(const char *cg, void *arg)
 	}
 
 	/* room for exactly one more page */
-	if (set_limit(cg, BASE + PG))
+	if (set_limit(cg, 0, BASE + PG))
 		return KSFT_FAIL;
 
 	if (serial) {
@@ -185,7 +183,72 @@ static int allocate_one_slot(const char *cg, void *arg)
 	return on_node0 == 1 ? KSFT_PASS : KSFT_FAIL;
 }
 
-static int run_in_new_cgroup(const char *root, const char *cpus, int serial)
+static void set_policy(int mode, int node)
+{
+	unsigned long mask = 1UL << node;
+
+	if (syscall(SYS_set_mempolicy, mode, mode == MPOL_DEFAULT ? NULL : &mask,
+		    8 * sizeof(mask)))
+		ksft_exit_fail_perror("set_mempolicy");
+}
+
+/* Bytes that fit on @node before a page lands elsewhere. */
+static size_t room_on(int node)
+{
+	size_t len = 2 * BASE, off;
+	char *p;
+
+	set_policy(MPOL_PREFERRED, node);
+	p = map_pages(len);
+	for (off = 0; off < len; off += PG) {
+		p[off] = 1;
+		if (node_of(p + off) != node)
+			break;
+	}
+	munmap(p, len);
+	set_policy(MPOL_DEFAULT, node);
+	return off;
+}
+
+/*
+ * This test moves 32 MiB from node 0 to node 1, with a 64 MiB limit on each.
+ * The count must follow the pages, leaving room for 32 MiB more on node 1 and
+ * 64 MiB on node 0.
+ */
+static int migrate_to_node1(const char *cg, void *arg)
+{
+	size_t len = BASE / 2, off, room0, room1;
+	char *p;
+
+	if (set_limit(cg, 0, BASE) || set_limit(cg, 1, BASE))
+		return KSFT_FAIL;
+
+	set_policy(MPOL_BIND, 0);
+	p = map_pages(len);
+	for (off = 0; off < len; off += PG)
+		p[off] = 1;
+	set_policy(MPOL_DEFAULT, 0);
+
+	for (off = 0; off < len; off += PG) {
+		void *page = p + off;
+		int target = 1, status = -1;
+
+		if (syscall(SYS_move_pages, 0, 1UL, &page, &target, &status,
+			    MPOL_MF_MOVE) || status != 1)
+			return KSFT_FAIL;
+	}
+
+	room1 = room_on(1);
+	room0 = room_on(0);
+	ksft_print_msg("after moving 32 MiB: room on node 1 %zu MiB, node 0 %zu MiB\n",
+		       room1 >> 20, room0 >> 20);
+	if (!values_close(room1, BASE - len, 10) || !values_close(room0, BASE, 10))
+		return KSFT_FAIL;
+	return KSFT_PASS;
+}
+
+static int run_in_new_cgroup(const char *root, const char *cpus,
+			     int (*fn)(const char *cg, void *arg), void *arg)
 {
 	char *cg = cg_name(root, "memcg_node_limit_test");
 	int ret = KSFT_FAIL;
@@ -200,7 +263,7 @@ static int run_in_new_cgroup(const char *root, const char *cpus, int serial)
 		ret = KSFT_SKIP;
 		goto out;
 	}
-	ret = cg_run(cg, allocate_one_slot, (void *)(long)serial);
+	ret = cg_run(cg, fn, arg);
 out:
 	if (cg) {
 		cg_destroy(cg);
@@ -242,9 +305,13 @@ int main(void)
 	if (balancing_len > 0)
 		write_text(NUMA_BALANCING, "0", 1);
 
-	ksft_set_plan(2);
-	report(run_in_new_cgroup(root, cpus, 1), "one thread at a time");
-	report(run_in_new_cgroup(root, cpus, 0), "concurrent");
+	ksft_set_plan(3);
+	report(run_in_new_cgroup(root, cpus, allocate_one_slot, (void *)1L),
+	       "one thread at a time");
+	report(run_in_new_cgroup(root, cpus, allocate_one_slot, (void *)0L),
+	       "concurrent");
+	report(run_in_new_cgroup(root, cpus, migrate_to_node1, NULL),
+	       "migration moves the count");
 
 	if (balancing_len > 0)
 		write_text(NUMA_BALANCING, balancing, balancing_len);
