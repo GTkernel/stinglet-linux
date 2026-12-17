@@ -61,6 +61,7 @@
 #include <linux/resume_user_mode.h>
 #include <linux/psi.h>
 #include <linux/seq_buf.h>
+#include <linux/page_ext.h>
 #include <linux/sched/isolation.h>
 #include <linux/kmemleak.h>
 #include "internal.h"
@@ -3713,7 +3714,6 @@ static bool alloc_mem_cgroup_per_node_info(struct mem_cgroup *memcg, int node)
 	lruvec_init(&pn->lruvec);
 	pn->memcg = memcg;
 
-	pn->max = PAGE_COUNTER_MAX;
 	page_counter_init(&pn->memory, NULL, false);
 
 	memcg->nodeinfo[node] = pn;
@@ -4562,6 +4562,156 @@ int memory_stat_show(struct seq_file *m, void *v)
 	return 0;
 }
 
+/* Set on a page between its allocation and its memcg charge. */
+struct memcg_node_page_ext {
+	struct mem_cgroup *reserved;
+};
+
+static bool __init need_memcg_node_page_ext(void)
+{
+	return !mem_cgroup_disabled();
+}
+
+struct page_ext_operations memcg_node_page_ext_ops = {
+	.size = sizeof(struct memcg_node_page_ext),
+	.need = need_memcg_node_page_ext,
+};
+
+/* Enabled by the first write to memory.max_per_node, never disabled. */
+DEFINE_STATIC_KEY_FALSE(memcg_node_limit_key);
+
+/*
+ * Should this allocation count against the caller's per-node limit right away?
+ * Only user memory that will be charged as a folio (or freed again) qualifies:
+ * __GFP_HARDWALL marks GFP_USER and friends, and __GFP_ACCOUNT marks kernel
+ * memory, which is not part of the per-node count. Allocations that must not
+ * fail are left alone; they are still counted when charged.
+ */
+bool memcg_node_reserve_eligible(gfp_t gfp, unsigned int order)
+{
+	if (!in_task() || !(gfp & __GFP_HARDWALL))
+		return false;
+	if (gfp & (__GFP_ACCOUNT | __GFP_NOFAIL))
+		return false;
+	if (order && !(gfp & __GFP_COMP))
+		return false;
+	if (current->flags & (PF_KTHREAD | PF_MEMALLOC | PF_EXITING))
+		return false;
+	return !tsk_is_oom_victim(current);
+}
+
+/*
+ * Atomically charge the current task's per-node counter. Returns false if that
+ * would exceed the limit. On success *reserved is the memcg that was charged
+ * (with a css reference), or NULL if no limit applies.
+ */
+bool memcg_node_try_reserve(int nid, unsigned int order,
+			    struct mem_cgroup **reserved)
+{
+	struct page_counter *counter, *fail;
+	struct mem_cgroup *memcg;
+	bool ok = true;
+
+	*reserved = NULL;
+
+	rcu_read_lock();
+	memcg = mem_cgroup_from_task(current);
+	if (!memcg || mem_cgroup_is_root(memcg))
+		goto out;
+
+	counter = &memcg->nodeinfo[nid]->memory;
+	if (READ_ONCE(counter->max) == PAGE_COUNTER_MAX)
+		goto out;
+	if (!css_tryget(&memcg->css))
+		goto out;
+
+	if (page_counter_try_charge(counter, 1UL << order, &fail)) {
+		*reserved = memcg;
+	} else {
+		css_put(&memcg->css);
+		ok = false;
+	}
+out:
+	rcu_read_unlock();
+	return ok;
+}
+
+void memcg_node_cancel_reservation(int nid, unsigned int order,
+				   struct mem_cgroup *reserved)
+{
+	if (!reserved)
+		return;
+
+	page_counter_uncharge(&reserved->nodeinfo[nid]->memory, 1UL << order);
+	css_put(&reserved->css);
+}
+
+void memcg_node_commit_reservation(struct page *page, unsigned int order,
+				   struct mem_cgroup *reserved)
+{
+	struct memcg_node_page_ext *ext;
+	struct page_ext *page_ext;
+
+	if (!reserved)
+		return;
+
+	page_ext = page_ext_get(page);
+	if (!page_ext) {
+		memcg_node_cancel_reservation(page_to_nid(page), order, reserved);
+		return;
+	}
+	ext = page_ext_data(page_ext, &memcg_node_page_ext_ops);
+	WARN_ON_ONCE(ext->reserved);
+	WRITE_ONCE(ext->reserved, reserved);
+	page_ext_put(page_ext);
+}
+
+static struct mem_cgroup *memcg_node_take_reservation(struct page *page)
+{
+	struct mem_cgroup *reserved = NULL;
+	struct memcg_node_page_ext *ext;
+	struct page_ext *page_ext;
+
+	if (!static_branch_unlikely(&memcg_node_limit_key))
+		return NULL;
+
+	page_ext = page_ext_get(page);
+	if (!page_ext)
+		return NULL;
+	ext = page_ext_data(page_ext, &memcg_node_page_ext_ops);
+	if (READ_ONCE(ext->reserved))
+		reserved = xchg(&ext->reserved, NULL);
+	page_ext_put(page_ext);
+	return reserved;
+}
+
+void __memcg_node_release_page(struct page *page, unsigned int order)
+{
+	memcg_node_cancel_reservation(page_to_nid(page), order,
+				      memcg_node_take_reservation(page));
+}
+
+/* Count a folio that is being charged to @memcg on its node, exactly once. */
+static void memcg_node_charge_folio(struct mem_cgroup *memcg,
+				    struct folio *folio)
+{
+	struct mem_cgroup *reserved;
+	int nid = folio_nid(folio);
+
+	reserved = memcg_node_take_reservation(&folio->page);
+	if (reserved == memcg) {
+		/* already counted by the allocator */
+		css_put(&reserved->css);
+		return;
+	}
+	/* reserved by a different cgroup than the one paying (shared memory) */
+	memcg_node_cancel_reservation(nid, folio_order(folio), reserved);
+
+	if (!mem_cgroup_is_root(memcg))
+		page_counter_charge(&memcg->nodeinfo[nid]->memory,
+				    folio_nr_pages(folio));
+}
+
 #ifdef CONFIG_NUMA
 static inline unsigned long lruvec_page_state_output(struct lruvec *lruvec,
 						     int item)
@@ -4585,7 +4735,7 @@ bool memcg_node_allowed(int nid, unsigned int order, bool want_zone_movable)
 	if (!pn)
 		return true;
 
-	max = READ_ONCE(pn->max);
+	max = READ_ONCE(pn->memory.max);
 	if (max == PAGE_COUNTER_MAX)
 		return true;
 
@@ -4640,7 +4790,7 @@ bool memcg_zone_allowed(struct zoneref *z, bool **memcg_spans_zone_movable, bool
 	if (!pn)
 		return true;
 
-	max = READ_ONCE(pn->max);
+	max = READ_ONCE(pn->memory.max);
 	if (max == PAGE_COUNTER_MAX)
 		return true;
 
@@ -4698,7 +4848,7 @@ static int memory_max_per_node_show(struct seq_file *m, void *v)
 	int nid;
 
 	for_each_node(nid) {
-		max = READ_ONCE(memcg->nodeinfo[nid]->max);
+		max = READ_ONCE(memcg->nodeinfo[nid]->memory.max);
 		if (max != PAGE_COUNTER_MAX)
 			seq_printf(m, "%d %llu\n", nid, (u64)max * PAGE_SIZE);
 	}
@@ -4732,7 +4882,9 @@ static ssize_t memory_max_per_node_write(struct kernfs_open_file *of,
 
 	node_info = memcg->nodeinfo[node_id];
 
-	xchg(&node_info->max, max);
+	/* before publishing the limit, so no reservation can be missed on free */
+	static_branch_enable(&memcg_node_limit_key);
+	xchg(&node_info->memory.max, max);
 
 	if (!memcg->spans_zone_movable) {
 		node_zones = NODE_DATA(node_id)->node_zones;
@@ -4975,22 +5127,16 @@ void mem_cgroup_calculate_protection_path(struct mem_cgroup *root,
 static int charge_memcg(struct folio *folio, struct mem_cgroup *memcg,
 			gfp_t gfp)
 {
-	struct mem_cgroup_per_node *pn;
-	long nr_pages = folio_nr_pages(folio);
-	int nid, ret;
+	int ret;
 
-	ret = try_charge(memcg, gfp, nr_pages);
+	ret = try_charge(memcg, gfp, folio_nr_pages(folio));
 	if (ret)
 		goto out;
 
 	css_get(&memcg->css);
 	commit_charge(folio, memcg);
 	memcg1_commit_charge(folio, memcg);
-
-	nid = folio_nid(folio);
-	pn = memcg->nodeinfo[nid];
-	if (pn)
-		page_counter_charge(&pn->memory, nr_pages);
+	memcg_node_charge_folio(memcg, folio);
 out:
 	return ret;
 }
@@ -5252,6 +5398,9 @@ void mem_cgroup_replace_folio(struct folio *old, struct folio *new)
 	if (!memcg)
 		return;
 
+	/* The copying task may not own the folio: drop its reservation */
+	memcg_node_release_page(&new->page, folio_order(new));
+
 	/* Force-charge the new page. The old one will be freed soon */
 	if (!mem_cgroup_is_root(memcg)) {
 		page_counter_charge(&memcg->memory, nr_pages);
@@ -5297,6 +5446,9 @@ void mem_cgroup_migrate(struct folio *old, struct folio *new)
 	VM_WARN_ON_ONCE_FOLIO(!folio_test_hugetlb(old) && !memcg, old);
 	if (!memcg)
 		return;
+
+	/* The copying task may not own the folio: drop its reservation */
+	memcg_node_release_page(&new->page, folio_order(new));
 
 	/* Transfer the charge and the css ref */
 	commit_charge(new, memcg);

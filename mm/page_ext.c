@@ -9,6 +9,7 @@
 #include <linux/page_owner.h>
 #include <linux/page_idle.h>
 #include <linux/page_table_check.h>
+#include <linux/memcontrol.h>
 #include <linux/rcupdate.h>
 #include <linux/pgalloc_tag.h>
 
@@ -77,6 +78,9 @@ static struct page_ext_operations page_idle_ops __initdata = {
 #endif
 
 static struct page_ext_operations *page_ext_ops[] __initdata = {
+#ifdef CONFIG_MEMCG
+	&memcg_node_page_ext_ops,
+#endif
 #ifdef CONFIG_PAGE_OWNER
 	&page_owner_ops,
 #endif

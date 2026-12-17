@@ -625,6 +625,8 @@ struct alloc_context {
 	/* Set by __alloc_pages_slowpath() before reclaim and compaction */
 	unsigned int reclaim_compact_order;
 
+	/* Reserve room under memory.max_per_node for this allocation */
+	bool memcg_reserve;
 	/* Nodes with room under memory.max_per_node */
 	nodemask_t memcg_nodemask;
 };
