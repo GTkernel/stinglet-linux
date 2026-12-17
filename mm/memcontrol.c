@@ -5398,7 +5398,7 @@ void mem_cgroup_replace_folio(struct folio *old, struct folio *new)
 	if (!memcg)
 		return;
 
-	/* reserved for the task doing the copy, which may not own the folio */
+	/* The copying task may not own the folio: drop its reservation */
 	memcg_node_release_page(&new->page, folio_order(new));
 
 	/* Force-charge the new page. The old one will be freed soon */
@@ -5447,7 +5447,7 @@ void mem_cgroup_migrate(struct folio *old, struct folio *new)
 	if (!memcg)
 		return;
 
-	/* reserved for the task doing the copy, which may not own the folio */
+	/* The copying task may not own the folio: drop its reservation */
 	memcg_node_release_page(&new->page, folio_order(new));
 
 	/* Transfer the charge and the css ref */
