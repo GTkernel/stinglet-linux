@@ -6,6 +6,7 @@ test_freezer
 test_hugetlb_memcg
 test_kill
 test_kmem
+test_memcg_node_limit
 test_memcontrol
 test_pids
 test_zswap
