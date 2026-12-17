@@ -4704,7 +4704,7 @@ static void memcg_node_charge_folio(struct mem_cgroup *memcg,
 		css_put(&reserved->css);
 		return;
 	}
-	/* reserved by a different cgroup than the one paying (shared memory) */
+	/* reserved by another cgroup, e.g. shared memory or migration */
 	memcg_node_cancel_reservation(nid, folio_order(folio), reserved);
 
 	if (!mem_cgroup_is_root(memcg))
@@ -5398,10 +5398,8 @@ void mem_cgroup_replace_folio(struct folio *old, struct folio *new)
 	if (!memcg)
 		return;
 
-	/* The copying task may not own the folio: drop its reservation */
-	memcg_node_release_page(&new->page, folio_order(new));
-
 	/* Force-charge the new page. The old one will be freed soon */
+	memcg_node_charge_folio(memcg, new);
 	if (!mem_cgroup_is_root(memcg)) {
 		page_counter_charge(&memcg->memory, nr_pages);
 		if (do_memsw_account())
@@ -5419,8 +5417,8 @@ void mem_cgroup_replace_folio(struct folio *old, struct folio *new)
  * @new: Replacement folio.
  *
  * Transfer the memcg data from the old folio to the new folio for migration.
- * The old folio's data info will be cleared. Note that the memory counters
- * will remain unchanged throughout the process.
+ * The old folio's data info will be cleared. The cgroup's memory counters
+ * remain unchanged; the per-node count follows the folio to @new's node.
  *
  * Both folios must be locked, @new->mapping must be set up.
  */
@@ -5447,11 +5445,14 @@ void mem_cgroup_migrate(struct folio *old, struct folio *new)
 	if (!memcg)
 		return;
 
-	/* The copying task may not own the folio: drop its reservation */
-	memcg_node_release_page(&new->page, folio_order(new));
-
 	/* Transfer the charge and the css ref */
 	commit_charge(new, memcg);
+
+	/* The new folio may be on another node: move the per-node charge */
+	memcg_node_charge_folio(memcg, new);
+	if (!mem_cgroup_is_root(memcg))
+		page_counter_uncharge(&memcg->nodeinfo[folio_nid(old)]->memory,
+				      folio_nr_pages(old));
 
 	/* Warning should never happen, so don't worry about refcount non-0 */
 	WARN_ON_ONCE(folio_unqueue_deferred_split(old));
