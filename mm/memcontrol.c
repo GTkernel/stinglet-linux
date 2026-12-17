@@ -5398,6 +5398,9 @@ void mem_cgroup_replace_folio(struct folio *old, struct folio *new)
 	if (!memcg)
 		return;
 
+	/* reserved for the task doing the copy, which may not own the folio */
+	memcg_node_release_page(&new->page, folio_order(new));
+
 	/* Force-charge the new page. The old one will be freed soon */
 	if (!mem_cgroup_is_root(memcg)) {
 		page_counter_charge(&memcg->memory, nr_pages);
@@ -5443,6 +5446,9 @@ void mem_cgroup_migrate(struct folio *old, struct folio *new)
 	VM_WARN_ON_ONCE_FOLIO(!folio_test_hugetlb(old) && !memcg, old);
 	if (!memcg)
 		return;
+
+	/* reserved for the task doing the copy, which may not own the folio */
+	memcg_node_release_page(&new->page, folio_order(new));
 
 	/* Transfer the charge and the css ref */
 	commit_charge(new, memcg);

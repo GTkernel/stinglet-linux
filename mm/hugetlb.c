@@ -1983,6 +1983,9 @@ static struct folio *alloc_buddy_hugetlb_folio(int order, gfp_t gfp_mask,
 		return NULL;
 	}
 
+	/* like memory.max, count huge pages only if they are charged */
+	memcg_node_release_page(&folio->page, order);
+
 	__count_vm_event(HTLB_BUDDY_PGALLOC);
 	return folio;
 }

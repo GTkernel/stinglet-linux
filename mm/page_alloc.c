@@ -4256,7 +4256,7 @@ __alloc_pages_direct_compact(gfp_t gfp_mask, unsigned int order,
 		if (memcg_node_try_reserve(page_to_nid(page), order, &reserved)) {
 			memcg_node_commit_reservation(page, order, reserved);
 		} else {
-			__free_pages(page, order);
+			free_frozen_pages(page, order);
 			page = NULL;
 		}
 	}
