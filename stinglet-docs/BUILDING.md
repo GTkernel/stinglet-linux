@@ -2,7 +2,7 @@
 
 ## Node
 
-Use one bare-metal node with two NUMA nodes (a c220g5 works) running Ubuntu
+Use one bare-metal c220g5 or c240g5 node (both have two NUMA nodes) running Ubuntu
 22.04. Run the commands below on the node, in order, in one shell.
 
 ## Build and install
