@@ -42,8 +42,15 @@ Keep the stock kernel as the default and boot the new one once. If it does not
 come up, power cycling the node from the CloudLab page returns to the stock
 kernel.
 
+In `/etc/default/grub`, set the default entry to the saved one:
+
+```
+GRUB_DEFAULT=saved
+```
+
+Then update GRUB, pick the kernels and reboot:
+
 ```bash
-sudo sed -i 's/^GRUB_DEFAULT=.*/GRUB_DEFAULT=saved/' /etc/default/grub
 sudo update-grub
 sudo grub-set-default "Advanced options for Ubuntu>Ubuntu, with Linux $(uname -r)"
 sudo grub-reboot "Advanced options for Ubuntu>Ubuntu, with Linux $(make -s kernelrelease)"
