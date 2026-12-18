@@ -101,6 +101,15 @@ static void release(uint64_t addr)
 		ksft_exit_fail_perror("UFFDIO_ZEROPAGE");
 }
 
+/*
+ * This test fills node 0 to its limit, raises the limit by one page, and has
+ * NTHREADS threads each allocate one page. At most one may land on node 0.
+ *
+ * To line the threads up, each page is filled with UFFDIO_COPY from a source
+ * page that is itself registered with userfaultfd. The kernel allocates the
+ * destination page (per-node check), blocks while copying from the source, and
+ * only charges it (per-node count) once the source fault is resolved.
+ */
 static int allocate_one_slot(const char *cg, void *arg)
 {
 	int serial = (long)arg;
@@ -203,6 +212,11 @@ static size_t room_on(int node)
 	return off;
 }
 
+/*
+ * This test moves 32 MiB from node 0 to node 1, with a 64 MiB limit on each.
+ * The count must follow the pages, leaving room for 32 MiB more on node 1 and
+ * 64 MiB on node 0.
+ */
 static int migrate_to_node1(const char *cg, void *arg)
 {
 	size_t len = BASE / 2, off, room0, room1;
@@ -263,6 +277,11 @@ static bool node1_movable_only(void)
 	return movable;
 }
 
+/*
+ * This test touches 700 MiB with memory.max at 768 MiB and node 1 limited to
+ * 256 MiB, and checks that the ZONE_MOVABLE watermark sends at least 128 MiB
+ * to node 1. Node 0 has no limit of its own.
+ */
 static int steer_to_movable_node(const char *cg, void *arg)
 {
 	size_t len = 700UL << 20, off, on_node1 = 0;
