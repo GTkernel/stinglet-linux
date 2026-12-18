@@ -296,6 +296,18 @@ static int __init cmdline_parse_kernelcore(char *p)
 early_param("kernelcore", cmdline_parse_kernelcore);
 
 /*
+ * Testing only: put all of one node's memory in ZONE_MOVABLE, the way a
+ * hotpluggable CXL node comes up with movable_node, on hardware without one.
+ */
+static int fake_movable_node __initdata = NUMA_NO_NODE;
+
+static int __init cmdline_parse_fake_movable_node(char *p)
+{
+	return kstrtoint(p, 0, &fake_movable_node);
+}
+early_param("fake_movable_node", cmdline_parse_fake_movable_node);
+
+/*
  * movablecore=size sets the amount of memory for use for allocations that
  * can be reclaimed or migrated.
  */
@@ -367,6 +379,15 @@ static void __init find_zone_movable_pfns_for_nodes(void)
 
 	/* Need to find movable_zone earlier when movable_node is specified. */
 	find_usable_zone_for_movable();
+
+	if (fake_movable_node >= 0 && fake_movable_node < MAX_NUMNODES &&
+	    node_state(fake_movable_node, N_MEMORY)) {
+		unsigned long start_pfn, end_pfn;
+
+		get_pfn_range_for_nid(fake_movable_node, &start_pfn, &end_pfn);
+		zone_movable_pfn[fake_movable_node] = start_pfn;
+		goto out2;
+	}
 
 	/*
 	 * If movable_node is specified, ignore kernelcore and movablecore
