@@ -19,7 +19,10 @@ git clone --depth 1 -b $BRANCH https://github.com/GTkernel/stinglet-linux.git
 cd stinglet-linux
 
 cp /boot/config-$(uname -r) .config
-yes '' | make localmodconfig
+make olddefconfig
+make localmodconfig
+
+# Debug info and signing keys only slow the build down or need keys that are not here.
 scripts/config -e MEMCG -e CPUSETS -e NUMA -e USERFAULTFD \
     -d DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT -d DEBUG_INFO_DWARF5 -e DEBUG_INFO_NONE -d DEBUG_INFO_BTF \
     --set-str SYSTEM_TRUSTED_KEYS "" --set-str SYSTEM_REVOCATION_KEYS "" \
@@ -64,8 +67,8 @@ After reconnecting, `uname -r` should contain `-stinglet`.
 The limit is written as `<node> <bytes>`. Suffixes such as `M` and `G` work, and
 `<node> max` removes the limit. Reading the file lists the nodes that have a
 limit. It is only enforced once a child cpuset exists, so enable both controllers. This
-gives a cgroup 256 MiB on node 0, then writes 400 MiB from a shell running on
-node 0:
+gives a cgroup 256 MiB on node 0, moves the current shell into it, and writes
+400 MiB:
 
 ```bash
 cg=/sys/fs/cgroup/demo
@@ -74,14 +77,16 @@ sudo mkdir $cg
 cat /sys/devices/system/node/node0/cpulist | sudo tee $cg/cpuset.cpus
 echo "0 256M" | sudo tee $cg/memory.max_per_node
 
-sudo sh -c "echo \$\$ > $cg/cgroup.procs && dd if=/dev/zero of=/dev/shm/demo bs=1M count=400"
+echo $$ | sudo tee $cg/cgroup.procs
+dd if=/dev/zero of=/dev/shm/demo bs=1M count=400
 grep -E "^(anon|shmem) " $cg/memory.numa_stat
 ```
 
 The counts are in bytes. `shmem` should show no more than 268435456 (256 MiB) on
-`N0` and the rest on `N1`. Clean up with:
+`N0` and the rest on `N1`. Move the shell back out and clean up with:
 
 ```bash
+echo $$ | sudo tee /sys/fs/cgroup/cgroup.procs
 sudo rm /dev/shm/demo
 sudo rmdir $cg
 ```
@@ -122,7 +127,7 @@ After the reboot, turn off swap and the CPUs of node 1:
 
 ```bash
 sudo swapoff -a
-for cpu in /sys/devices/system/node/node1/cpu[0-9]*; do echo 0 | sudo tee $cpu/online; done
+echo 0 | sudo tee /sys/devices/system/node/node1/cpu[0-9]*/online
 ```
 
 The selftest above then also runs the steering case, which skips when node 1
