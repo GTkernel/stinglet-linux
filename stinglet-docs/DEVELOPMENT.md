@@ -96,11 +96,17 @@ page allocator.
 
 A CloudLab node has no CXL memory. Node 1 can stand in for it: no CPUs, and
 all of its memory in `ZONE_MOVABLE`, which is how hot-plugged CXL memory comes
-up. The `fake_movable_node=1` boot option does the second part. Add it to the
-kernel command line:
+up. The `fake_movable_node=1` boot option does the second part. In
+`/etc/default/grub`, add it to the `GRUB_CMDLINE_LINUX_DEFAULT` line (leave
+`GRUB_CMDLINE_LINUX`, which CloudLab fills in, alone):
+
+```
+GRUB_CMDLINE_LINUX_DEFAULT="fake_movable_node=1"
+```
+
+Then apply it and reboot:
 
 ```bash
-sudo sed -i 's/^GRUB_CMDLINE_LINUX_DEFAULT="/&fake_movable_node=1 /' /etc/default/grub
 sudo update-grub
 sudo reboot
 ```
@@ -113,12 +119,8 @@ for cpu in /sys/devices/system/node/node1/cpu[0-9]*; do echo 0 | sudo tee $cpu/o
 ```
 
 The selftest above then also runs the steering case, which skips when node 1
-is not movable-only. To go back to a normal boot, remove the option and reboot:
-
-```bash
-sudo sed -i 's/fake_movable_node=1 //' /etc/default/grub
-sudo update-grub
-sudo reboot
-```
+is not movable-only. To go back to a normal boot, set the line in
+`/etc/default/grub` back to `GRUB_CMDLINE_LINUX_DEFAULT=""`, then run
+`sudo update-grub` and `sudo reboot`.
 
 The option is for testing only. Leave it out on a node with real CXL memory.
