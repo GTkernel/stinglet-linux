@@ -6,9 +6,11 @@
 #include <linux/userfaultfd.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -247,6 +249,59 @@ static int migrate_to_node1(const char *cg, void *arg)
 	return KSFT_PASS;
 }
 
+/* True if all of node 1's memory is in ZONE_MOVABLE, as for hot-plugged CXL. */
+static bool node1_movable_only(void)
+{
+	char line[256], zone[32] = "";
+	bool movable = false;
+	int node = -1;
+	FILE *f = fopen("/proc/zoneinfo", "r");
+
+	if (!f)
+		return false;
+	while (fgets(line, sizeof(line), f)) {
+		unsigned long present;
+
+		if (sscanf(line, "Node %d, zone %31s", &node, zone) == 2)
+			continue;
+		if (node != 1 || sscanf(line, " present %lu", &present) != 1 ||
+		    !present)
+			continue;
+		if (strcmp(zone, "Movable")) {
+			movable = false;
+			break;
+		}
+		movable = true;
+	}
+	fclose(f);
+	return movable;
+}
+
+/*
+ * This test touches 700 MiB with memory.max at 768 MiB and node 1 limited to
+ * 256 MiB. Node 0 has no limit of its own, so only the ZONE_MOVABLE watermark
+ * (99% of memory.max minus node 1's limit, about 507 MiB) can send pages to
+ * node 1.
+ */
+static int steer_to_movable_node(const char *cg, void *arg)
+{
+	size_t len = 700UL << 20, off, on_node1 = 0;
+	char *p;
+
+	if (cg_write(cg, "memory.max", "768M") || set_limit(cg, 0, 768UL << 20) ||
+	    set_limit(cg, 1, 256UL << 20))
+		return KSFT_FAIL;
+
+	p = map_pages(len);
+	for (off = 0; off < len; off += PG) {
+		p[off] = 1;
+		if (node_of(p + off) == 1)
+			on_node1 += PG;
+	}
+	ksft_print_msg("touched 700 MiB: %zu MiB landed on node 1\n", on_node1 >> 20);
+	return on_node1 >= (128UL << 20) ? KSFT_PASS : KSFT_FAIL;
+}
+
 static int run_in_new_cgroup(const char *root, const char *cpus,
 			     int (*fn)(const char *cg, void *arg), void *arg)
 {
@@ -305,13 +360,18 @@ int main(void)
 	if (balancing_len > 0)
 		write_text(NUMA_BALANCING, "0", 1);
 
-	ksft_set_plan(3);
+	ksft_set_plan(4);
 	report(run_in_new_cgroup(root, cpus, allocate_one_slot, (void *)1L),
 	       "one thread at a time");
 	report(run_in_new_cgroup(root, cpus, allocate_one_slot, (void *)0L),
 	       "concurrent");
 	report(run_in_new_cgroup(root, cpus, migrate_to_node1, NULL),
 	       "migration moves the count");
+	if (node1_movable_only())
+		report(run_in_new_cgroup(root, cpus, steer_to_movable_node, NULL),
+		       "steering to a movable-only node");
+	else
+		ksft_test_result_skip("steering to a movable-only node (node 1 is not movable-only)\n");
 
 	if (balancing_len > 0)
 		write_text(NUMA_BALANCING, balancing, balancing_len);

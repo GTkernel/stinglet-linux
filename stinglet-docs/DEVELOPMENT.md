@@ -91,3 +91,34 @@ sudo tools/testing/selftests/cgroup/test_memcg_node_limit
 
 Every case should pass. Run it after any change to the memory controller or the
 page allocator.
+
+## Fake a CXL node
+
+A CloudLab node has no CXL memory. Node 1 can stand in for it: no CPUs, and
+all of its memory in `ZONE_MOVABLE`, which is how hot-plugged CXL memory comes
+up. The `fake_movable_node=1` boot option does the second part. Add it to the
+kernel command line:
+
+```bash
+sudo sed -i 's/^GRUB_CMDLINE_LINUX_DEFAULT="/&fake_movable_node=1 /' /etc/default/grub
+sudo update-grub
+sudo reboot
+```
+
+After the reboot, turn off swap and the CPUs of node 1:
+
+```bash
+sudo swapoff -a
+for cpu in /sys/devices/system/node/node1/cpu[0-9]*; do echo 0 | sudo tee $cpu/online; done
+```
+
+The selftest above then also runs the steering case, which skips when node 1
+is not movable-only. To go back to a normal boot, remove the option and reboot:
+
+```bash
+sudo sed -i 's/fake_movable_node=1 //' /etc/default/grub
+sudo update-grub
+sudo reboot
+```
+
+The option is for testing only. Leave it out on a node with real CXL memory.
